@@ -1,0 +1,82 @@
+"""Read-only Revolut X public market adapter."""
+
+import json
+import math
+import os
+import time
+from dataclasses import dataclass
+from urllib.error import HTTPError
+from urllib.parse import quote, urlencode
+from urllib.request import Request, urlopen
+
+
+class Cancelled(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Quote:
+    last: float
+    bid: float
+    ask: float
+
+
+class RevolutMarket:
+    def __init__(self, cancel):
+        self.cancel = cancel
+        self.region = os.environ.get("REVO_REGION", "EEA")
+        self.next_request = 0.0
+
+    def request(self, path, **params):
+        query = urlencode(dict(region=self.region, **params))
+        url = f"https://revx.revolut.com/api/1.0/public/{path}?{query}"
+        for attempt in range(3):
+            if self.cancel.wait(max(0, self.next_request - time.monotonic())):
+                raise Cancelled()
+            self.next_request = time.monotonic() + 1.05
+            try:
+                with urlopen(Request(url, headers={"User-Agent": "RevoStudio/1"}), timeout=10) as response:
+                    return json.load(response)
+            except HTTPError as exc:
+                if exc.code != 429 or attempt == 2:
+                    raise
+                delay = float(exc.headers.get("Retry-After", "1000")) / 1000
+                self.next_request = time.monotonic() + max(1.05, delay)
+
+    def quotes(self):
+        data = self.request("tickers")
+        result = {}
+        for row in data["data"]:
+            symbol = row["symbol"].replace("-", "/")
+            if not symbol.endswith("/USD"):
+                continue
+            try:
+                prices = [float(row[key]) for key in ("last_price", "bid", "ask")]
+            except (TypeError, ValueError, KeyError):
+                continue
+            if all(p > 0 and math.isfinite(p) for p in prices) and prices[1] <= prices[2]:
+                result[symbol] = Quote(*prices)
+        if not result:
+            raise ValueError(f"No USD quotes available in {self.region}.")
+        return data["metadata"]["timestamp"] / 1000, result
+
+    def history(self, symbol, start, end, interval):
+        path = "candles/" + quote(symbol.replace("/", "-"), safe="")
+        cursor = start
+        step = interval * 60
+        while cursor < end:
+            boundary = min(end, cursor + 200 * step)
+            data = self.request(
+                path, interval=interval, since=int(cursor * 1000), until=int(boundary * 1000) - 1
+            )
+            for bar in data["data"]:
+                opened = bar["start"] / 1000
+                price = float(bar["close"])
+                if (
+                    cursor <= opened < boundary
+                    and opened + step <= end
+                    and math.isfinite(price)
+                    and price > 0
+                ):
+                    yield opened + step, price
+            cursor = boundary

@@ -1,4 +1,7 @@
 # Byte-compiled / optimized / DLL files
+.revo-workspace.json
+.revo-workspace.tmp
+.revo-paper.sqlite3*
 __pycache__/
 *.py[codz]
 *$py.class
