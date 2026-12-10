@@ -5,10 +5,10 @@ import operator
 import re
 import runpy
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from .indicators import FOURIER_DEFAULTS, Metrics
+from .indicators import FOURIER_DEFAULTS, MetricUnavailable, Metrics
 
 
 @dataclass(frozen=True)
@@ -19,6 +19,13 @@ class Context:
     previous: float
     entry: float = 0.0
     metrics: Metrics = Metrics()
+    intervals: dict = field(default_factory=dict)
+
+    def at_interval(self, minutes=0):
+        """Return the snapshot at a source's requested UTC interval."""
+        if not minutes or minutes * 60 == self.metrics.seconds:
+            return self.metrics
+        return self.intervals.get(minutes, Metrics())
 
 
 @dataclass
@@ -27,11 +34,70 @@ class Rule:
     name: str
     kind: str
     description: str
-    inputs: dict[str, float]
+    inputs: dict[str, float | None]
     outputs: tuple[str, ...]
     settings: dict[str, float]
     check: Callable
     uses_metrics: bool = False
+    input_types: dict = field(default_factory=dict)
+    output_types: dict = field(default_factory=dict)
+    listed: bool = True
+
+    def __post_init__(self):
+        for ports, types in ((self.inputs, self.input_types), (self.outputs, self.output_types)):
+            if any(name not in ports or kind not in ("scalar", "series", "harmonics") for name, kind in types.items()):
+                raise ValueError(f"{self.name} declares an unknown port or port type")
+
+
+def variable(field_name, as_series):
+    def read(ctx, inputs, settings, outputs):
+        if field_name == "prices" and not as_series:
+            outputs["Value"] = ctx.price
+            return True
+        snapshot = ctx.at_interval(settings.get("Interval min", 0))
+        values = getattr(snapshot, field_name)
+        if not values:
+            raise MetricUnavailable()
+        if as_series:
+            outputs["Series"] = values
+        else:
+            outputs["Value"] = values[-1]
+        return True
+    return read
+
+
+def series_derivatives(ctx, inputs, settings, outputs):
+    outputs.update(zip(("First", "Second", "Third"), ctx.metrics.derivatives(inputs["Series"])))
+    return True
+
+
+def series_fourier(ctx, inputs, settings, outputs):
+    result = ctx.metrics.fourier(inputs["Series"], settings["Window"], settings["Harmonics"], settings["Horizon"])
+    outputs.update(Approximation=result.fitted, Harmonics=result.harmonics, Prediction=result.prediction)
+    return True
+
+
+def series_item(ctx, inputs, settings, outputs):
+    index = settings["Index"]
+    if int(index) != index:
+        raise ValueError("Index must be a whole number")
+    try:
+        outputs["Value"] = inputs["Series"][int(index)]
+    except IndexError:
+        raise MetricUnavailable()
+    return True
+
+
+def harmonic_item(ctx, inputs, settings, outputs):
+    rank = settings["Rank"]
+    if int(rank) != rank or rank < 1:
+        raise ValueError("Rank must be a positive whole number")
+    try:
+        component = inputs["Harmonics"][int(rank) - 1]
+    except IndexError:
+        raise MetricUnavailable()
+    outputs.update(zip(("Amplitude", "Wavelength", "Phase"), component))
+    return True
 
 
 def derivative_check(series):
@@ -138,10 +204,31 @@ def builtins():
                                ("transactions", "Transaction", "executed trades")):
         rules.append(Rule(f"{series}_derivatives", f"{name} derivatives", "Math",
                           f"First, second and third derivatives in {unit} per s, s² and s³.",
-                          {}, ("First", "Second", "Third"), {}, derivative_check(series), True))
+                          {}, ("First", "Second", "Third"), {}, derivative_check(series), True, listed=False))
     rules.append(Rule("fourier_price", "Fourier price", "Math",
                       "Fitted price and forecast in USD. Window and horizon are in completed intervals.",
-                      {}, ("Approximation", "Prediction"), FOURIER_DEFAULTS.copy(), fourier_price, True))
+                      {}, ("Approximation", "Prediction"), FOURIER_DEFAULTS.copy(), fourier_price, True, listed=False))
+    for key, name, attr in (("price", "Price", "prices"), ("transactions", "Transactions", "transactions"),
+                            ("volume", "Volume", "volumes")):
+        detail = {"price": "Current evaluation price.", "transactions": "Trades in the last closed interval.",
+                  "volume": "Base units traded in the last closed interval."}[key]
+        rules.append(Rule(key, name, "Variables", detail, {}, ("Value",), {}, variable(attr, False), key != "price"))
+        rules.append(Rule(key + "_series", name + " (Series)", "Variables",
+                          "Completed interval history. Set Interval min to 0 for the strategy default.",
+                          {}, ("Series",), {"Interval min": 0}, variable(attr, True), True,
+                          output_types={"Series": "series"}))
+    rules.extend((
+        Rule("derivative", "Derivative", "Math", "Backward differences per second at the source interval.",
+             {"Series": None}, ("First", "Second", "Third"), {}, series_derivatives, input_types={"Series": "series"}),
+        Rule("fourier", "Fourier", "Math", "Fit the input series and project its strongest harmonics forward.",
+             {"Series": None}, ("Approximation", "Harmonics", "Prediction"), FOURIER_DEFAULTS.copy(), series_fourier,
+             input_types={"Series": "series"}, output_types={"Harmonics": "harmonics", "Prediction": "series"}),
+        Rule("series_item", "Series value", "Math", "Read a sample by index. 0 is first and -1 is last.",
+             {"Series": None}, ("Value",), {"Index": -1}, series_item, input_types={"Series": "series"}),
+        Rule("harmonic_item", "Harmonic details", "Math", "Read a component by amplitude rank, starting at 1.",
+             {"Harmonics": None}, ("Amplitude", "Wavelength", "Phase"), {"Rank": 1}, harmonic_item,
+             input_types={"Harmonics": "harmonics"}),
+    ))
     return {r.key: r for r in rules}
 
 
@@ -195,8 +282,8 @@ def create_rule(folder, name, kind, inputs, outputs, registry):
         file.write(
             "def check(ctx, inputs, settings, outputs) -> bool:\n"
             "    # ctx also exposes symbol, timestamp, price, previous and entry.\n"
-            "    # ctx.metrics.derivative('price', 1) reads a completed-interval metric.\n"
-            "    # ctx.metrics.fourier() returns (approximation, prediction).\n"
+            "    # ctx.metrics.derivative(ctx.metrics.prices, 1) reads the price slope.\n"
+            "    # ctx.metrics.fourier(ctx.metrics.prices).prediction is a tuple of future prices.\n"
             "    # Read numeric inputs by name and assign named numeric outputs here.\n"
         )
         for port in outputs:

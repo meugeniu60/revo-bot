@@ -5,7 +5,7 @@ from dataclasses import asdict, dataclass, field
 from math import isfinite
 from uuid import uuid4
 
-from .indicators import INTERVALS, MetricUnavailable, fourier_parameters
+from .indicators import INTERVALS, MetricUnavailable, Series, fourier_parameters
 
 
 @dataclass
@@ -50,12 +50,14 @@ class Graph:
         a = registry[self.nodes[edge.source].rule]
         b = registry[self.nodes[edge.target].rule]
         if edge.flow:
-            if "Math" in (a.kind, b.kind) or (a.kind == "Sell" and b.kind != "Sell"):
+            if a.kind not in ("Buy", "Sell") or b.kind not in ("Buy", "Sell") or (a.kind == "Sell" and b.kind != "Sell"):
                 raise ValueError("Buy checks lead to buy or sell rules. Sell rules lead to other sell rules.")
             if any(e.flow and e.source == edge.source for e in self.edges):
                 raise ValueError("Remove the existing Next connection first.")
         elif edge.output not in a.outputs or edge.input not in b.inputs:
-            raise ValueError("Connect a numeric output to a numeric input.")
+            raise ValueError("Connect an output to an input.")
+        elif a.output_types.get(edge.output, "scalar") != b.input_types.get(edge.input, "scalar"):
+            raise ValueError("Connect matching port types: scalar, series or harmonics.")
         elif any(not e.flow and e.target == edge.target and e.input == edge.input for e in self.edges):
             raise ValueError("This input already has a connection.")
         pending = [edge.target]
@@ -82,9 +84,11 @@ class Graph:
         for item in data["nodes"]:
             node = Node(**item)
             rule = registry[node.rule]
-            node.values = {k: float(node.values.get(k, v)) for k, v in rule.inputs.items()}
+            node.values = {k: None if rule.input_types.get(k, "scalar") != "scalar" else float(node.values.get(k, v))
+                           for k, v in rule.inputs.items()}
             node.settings = {k: float(node.settings.get(k, v)) for k, v in rule.settings.items()}
-            if not all(map(isfinite, [node.x, node.y, *node.values.values(), *node.settings.values()])):
+            scalars = [v for k, v in node.values.items() if rule.input_types.get(k, "scalar") == "scalar"]
+            if not all(map(isfinite, (node.x, node.y, *scalars, *node.settings.values()))):
                 raise ValueError("Block coordinates and parameters must be finite.")
             graph.nodes[node.id] = node
         for item in data["edges"]:
@@ -113,8 +117,12 @@ class Strategy:
         self.graph = Graph.load(graph.dump(), registry)
         self.registry = registry.copy()
         for node in self.graph.nodes.values():
-            if node.rule == "fourier_price":
+            if node.rule in ("fourier_price", "fourier"):
                 fourier_parameters(*(node.settings[k] for k in ("Window", "Harmonics", "Horizon")))
+            if self.registry[node.rule].kind == "Variables":
+                minutes = node.settings.get("Interval min", 0)
+                if int(minutes) != minutes or not 0 <= minutes <= 1440:
+                    raise ValueError("Series interval must be 0 (strategy default) or 1–1440 whole minutes")
         flow = {e.source: e.target for e in graph.edges if e.flow}
         self.wires = {(e.target, e.input): (e.source, e.output) for e in graph.edges if not e.flow}
         self.chains = []
@@ -139,7 +147,14 @@ class Strategy:
                 if wire and wire[0] not in dependencies:
                     dependencies.add(wire[0])
                     pending.append(wire[0])
-        self.uses_metrics = any(registry[graph.nodes[nid].rule].uses_metrics for nid in dependencies)
+        self.metric_intervals = set()
+        for nid in dependencies:
+            node = self.graph.nodes[nid]
+            rule = self.registry[node.rule]
+            if rule.uses_metrics:
+                minutes = node.settings.get("Interval min", 0) if rule.kind == "Variables" else 0
+                self.metric_intervals.add(int(minutes or self.graph.interval_minutes))
+        self.uses_metrics = bool(self.metric_intervals)
 
     def evaluator(self, ctx):
         cache = {}
@@ -154,16 +169,30 @@ class Strategy:
                         wire = self.wires.get((nid, name))
                         if wire:
                             values[name] = evaluate(wire[0])[1][wire[1]]
-                            if values[name] is None:
-                                raise MetricUnavailable()
+                        elif rule.input_types.get(name, "scalar") != "scalar":
+                            raise MetricUnavailable()
+                        if values[name] is None:
+                            raise MetricUnavailable()
                     outputs = {}
                     result = rule.check(ctx, values, node.settings.copy(), outputs)
                     if type(result) is not bool:
                         raise ValueError("check() must return a bool")
                     for name in rule.outputs:
-                        if rule.kind == "Math" and rule.uses_metrics and outputs[name] is None:
+                        value = outputs[name]
+                        if value is None and rule.kind == "Math" and (rule.uses_metrics or node.rule == "derivative"):
                             continue
-                        if not isfinite(outputs[name]):
+                        kind = rule.output_types.get(name, "scalar")
+                        if kind == "series":
+                            if not isinstance(value, tuple):
+                                raise ValueError(f"{name} must be a tuple of samples")
+                            if not isinstance(value, Series):
+                                outputs[name] = Series(value, self.graph.interval_minutes * 60)
+                        elif kind == "harmonics":
+                            if not isinstance(value, tuple) or not all(
+                                isinstance(h, tuple) and len(h) == 3 and all(map(isfinite, h)) for h in value
+                            ):
+                                raise ValueError(f"{name} must contain harmonic triples")
+                        elif not isfinite(value):
                             raise ValueError(f"{name} must be a finite number")
                     cache[nid] = (result, outputs)
                 except MetricUnavailable:

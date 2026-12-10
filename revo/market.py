@@ -5,6 +5,7 @@ import math
 import os
 import time
 from dataclasses import dataclass
+from threading import Lock
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
@@ -34,14 +35,24 @@ class RevolutMarket:
         self.cancel = cancel
         self.region = os.environ.get("REVO_REGION", "EEA")
         self.next_request = 0.0
+        self.rate_lock = Lock()
+
+    def wait_for_request(self):
+        while not self.cancel.is_set():
+            with self.rate_lock:
+                now = time.monotonic()
+                delay = self.next_request - now
+                if delay <= 0:
+                    self.next_request = now + 1.05
+                    return
+            self.cancel.wait(delay)
+        raise Cancelled()
 
     def request(self, path, **params):
         query = urlencode(dict(region=self.region, **params))
         url = f"https://revx.revolut.com/api/1.0/public/{path}?{query}"
         for attempt in range(3):
-            if self.cancel.wait(max(0, self.next_request - time.monotonic())):
-                raise Cancelled()
-            self.next_request = time.monotonic() + 1.05
+            self.wait_for_request()
             try:
                 with urlopen(Request(url, headers={"User-Agent": "RevoStudio/1"}), timeout=10) as response:
                     return json.load(response)
@@ -49,7 +60,8 @@ class RevolutMarket:
                 if exc.code != 429 or attempt == 2:
                     raise
                 delay = float(exc.headers.get("Retry-After", "1000")) / 1000
-                self.next_request = time.monotonic() + max(1.05, delay)
+                with self.rate_lock:
+                    self.next_request = max(self.next_request, time.monotonic() + max(1.05, delay))
 
     def quotes(self):
         data = self.request("tickers")

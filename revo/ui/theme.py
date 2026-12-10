@@ -13,7 +13,8 @@ ORANGE = "#ffae6a"
 GREEN = "#82d9af"
 RED = "#ff606b"
 PURPLE = "#b8a2eb"
-COLORS = {"Buy": GREEN, "Sell": "#f3918b", "Math": PURPLE}
+BLUE = "#64b5ff"
+COLORS = {"Buy": GREEN, "Sell": "#f3918b", "Math": PURPLE, "Variables": ORANGE}
 FONT = "Segoe UI"
 MONO = "Consolas"
 

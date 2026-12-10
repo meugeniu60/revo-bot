@@ -5,7 +5,7 @@ from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from math import ceil
+from math import ceil, gcd
 from queue import Queue
 from threading import Event, Thread
 from urllib.error import URLError
@@ -62,14 +62,15 @@ class Portfolio:
         for symbol, quote in quotes.items():
             pos = self.positions.get(symbol)
             active = pos.strategy if pos else strategy
-            minutes = active.graph.interval_minutes
-            metrics = self.metrics.get(minutes, {}).get(symbol, Metrics())
-            seconds = minutes * 60
-            if metrics.end != int(stamp // seconds) * seconds:
-                metrics = Metrics()
+            snapshots = {}
+            for minutes in active.metric_intervals:
+                metrics = self.metrics.get(minutes, {}).get(symbol)
+                seconds = minutes * 60
+                if metrics is not None and metrics.end == int(stamp // seconds) * seconds:
+                    snapshots[minutes] = metrics
             ctx = Context(
                 symbol, stamp, quote.last, self.previous.get(symbol, quote.last), pos.entry if pos else 0,
-                metrics,
+                snapshots.get(active.graph.interval_minutes, Metrics()), snapshots,
             )
             if pos:
                 if pos.strategy.exit(ctx, pos.exits):
@@ -151,7 +152,7 @@ class LiveIndicators:
 
     def refresh(self, book, strategy, stamp, quotes):
         active = {strategy, *(p.strategy for p in book.positions.values())}
-        intervals = {s.graph.interval_minutes for s in active if s.uses_metrics}
+        intervals = set().union(*(s.metric_intervals for s in active))
         for minutes in book.metrics.keys() - intervals:
             del book.metrics[minutes]
         for minutes, (end, job) in list(self.pending.items()):
@@ -246,7 +247,8 @@ class Runner:
         if self.paper.metrics_region != region:
             self.paper.metrics.clear()
             self.paper.metrics_region = region
-        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="revo-indicators") as executor:
+        # Multiple intervals can page independently through one rate-limited market adapter.
+        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="revo-indicators") as executor:
             feed = LiveIndicators(executor, self.market_factory(self.cancel), self.log)
             try:
                 self._live_quotes(market, strategy, stamp, quotes, feed)
@@ -298,8 +300,13 @@ class Runner:
         seconds = interval * 60
         symbols = sorted(quotes)
         first_open = ceil(start / seconds) * seconds
-        trade_end = first_open
-        next_close = first_open + seconds
+        intervals = sorted(strategy.metric_intervals)
+        # Every requested boundary must land on a base bucket, including e.g. 2- and 3-minute sources.
+        base = gcd(*intervals) * 60 if intervals else seconds
+        trade_end = ceil(start / base) * base
+        next_close = trade_end + base
+        first_full = {m: (ceil(start / (m * 60)) + 1) * m * 60 for m in intervals}
+        totals = {m: {} for m in intervals}
         periods = 0
         for page in range(first_open, int(end), 200 * seconds):
             page_end = min(page + 200 * seconds, end)
@@ -308,11 +315,26 @@ class Runner:
                     raise Cancelled()
                 while strategy.uses_metrics and next_close <= stamp:
                     if next_close > trade_end:
-                        chunk_start = next_close - seconds
-                        trade_end = min(end, chunk_start + max(seconds, 3600))
-                        bars = market.trade_bars(chunk_start, trade_end, seconds)
-                    book.complete_interval(interval, next_close, bars.get(next_close, {}), symbols)
-                    next_close += seconds
+                        chunk_start = next_close - base
+                        trade_end = min(end, chunk_start + base * max(1, 3600 // base))
+                        bars = market.trade_bars(chunk_start, trade_end, base)
+                    bucket = bars.get(next_close, {})
+                    for minutes in intervals:
+                        duration = minutes * 60
+                        if next_close <= first_full[minutes] - duration:
+                            continue
+                        if duration == base:
+                            book.complete_interval(minutes, next_close, bucket, symbols)
+                            continue
+                        for symbol, bar in bucket.items():
+                            total = totals[minutes].setdefault(symbol, TradeBar())
+                            total.count += bar.count
+                            total.volume += bar.volume
+                            total.close = bar.close
+                        if next_close % duration == 0:
+                            book.complete_interval(minutes, next_close, totals[minutes], symbols)
+                            totals[minutes] = {}
+                    next_close += base
                 book.tick(stamp, marks, strategy, lambda message: None)
                 periods += 1
         if not periods:

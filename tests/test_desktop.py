@@ -55,8 +55,30 @@ class DesktopTests(unittest.TestCase):
             app.toggle_panel(name)
         app.expand_console()
         self.assertTrue(app.expanded)
+        self.root.after_cancel(app.save_job)
         app.save()
         self.assertTrue(app.save_path.exists())
+
+    def test_variables_and_blue_series_connection(self):
+        p = self.app.planner
+        p.change_category("Variables")
+        names = {r.name for r in p.registry.values() if r.kind == "Variables"}
+        self.assertEqual(names, {"Price", "Price (Series)", "Transactions", "Transactions (Series)",
+                                 "Volume", "Volume (Series)"})
+        source = p.graph.add(p.registry["price_series"], 40, 350)
+        source.settings["Interval min"] = 2
+        target = p.graph.add(p.registry["fourier"], 340, 350)
+        p.draw()
+        start = p.ports[(source.id, "out", "Series", False)]
+        end = p.ports[(target.id, "in", "Series", False)]
+        p.press(SimpleNamespace(x=start[0], y=start[1]))
+        p.motion(SimpleNamespace(x=end[0], y=end[1]))
+        self.assertEqual(p.c.itemcget("preview", "fill"), "#64b5ff")
+        p.release(SimpleNamespace(x=end[0], y=end[1]))
+        edge = next(e for e in p.graph.edges if e.source == source.id)
+        wire = next(item for item, action in p.actions.items() if action == ("edge", edge))
+        self.assertEqual(p.c.itemcget(wire, "fill"), "#64b5ff")
+        self.assertNotIn((source.id, "out", "", True), p.ports)
 
     def test_holdings_detail_and_custom_rule(self):
         app = self.app
