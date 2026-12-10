@@ -8,6 +8,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from .indicators import FOURIER_DEFAULTS, Metrics
+
 
 @dataclass(frozen=True)
 class Context:
@@ -16,6 +18,7 @@ class Context:
     price: float
     previous: float
     entry: float = 0.0
+    metrics: Metrics = Metrics()
 
 
 @dataclass
@@ -28,6 +31,22 @@ class Rule:
     outputs: tuple[str, ...]
     settings: dict[str, float]
     check: Callable
+    uses_metrics: bool = False
+
+
+def derivative_check(series):
+    def calculate(ctx, inputs, settings, outputs):
+        outputs.update(zip(("First", "Second", "Third"), ctx.metrics.derivatives(series)))
+        return True
+
+    return calculate
+
+
+def fourier_price(ctx, inputs, settings, outputs):
+    outputs["Approximation"], outputs["Prediction"] = ctx.metrics.fourier(
+        settings["Window"], settings["Harmonics"], settings["Horizon"]
+    )
+    return True
 
 
 def momentum(ctx, inputs, settings, outputs):
@@ -115,6 +134,14 @@ def builtins():
         rules.append(
             Rule(key, name, "Math", description, {"A": 1, "B": second}, ("Result",), {}, math_check(op))
         )
+    for series, name, unit in (("price", "Price", "USD"), ("volume", "Volume", "base units"),
+                               ("transactions", "Transaction", "executed trades")):
+        rules.append(Rule(f"{series}_derivatives", f"{name} derivatives", "Math",
+                          f"First, second and third derivatives in {unit} per s, s² and s³.",
+                          {}, ("First", "Second", "Third"), {}, derivative_check(series), True))
+    rules.append(Rule("fourier_price", "Fourier price", "Math",
+                      "Fitted price and forecast in USD. Window and horizon are in completed intervals.",
+                      {}, ("Approximation", "Prediction"), FOURIER_DEFAULTS.copy(), fourier_price, True))
     return {r.key: r for r in rules}
 
 
@@ -151,6 +178,7 @@ def create_rule(folder, name, kind, inputs, outputs, registry):
         "key": key,
         "name": name,
         "kind": kind,
+        "uses_metrics": True,
         "description": "Custom Python rule.",
         "inputs": dict.fromkeys(inputs, 0.0),
         "outputs": tuple(outputs),
@@ -166,7 +194,9 @@ def create_rule(folder, name, kind, inputs, outputs, registry):
         file.write(f"RULE = {pformat(spec, sort_dicts=False)}\n\n\n")
         file.write(
             "def check(ctx, inputs, settings, outputs) -> bool:\n"
-            "    # ctx exposes symbol, timestamp, price, previous and entry.\n"
+            "    # ctx also exposes symbol, timestamp, price, previous and entry.\n"
+            "    # ctx.metrics.derivative('price', 1) reads a completed-interval metric.\n"
+            "    # ctx.metrics.fourier() returns (approximation, prediction).\n"
             "    # Read numeric inputs by name and assign named numeric outputs here.\n"
         )
         for port in outputs:

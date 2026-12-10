@@ -2,13 +2,16 @@
 
 import time
 from bisect import bisect_right
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from math import ceil
 from queue import Queue
 from threading import Event, Thread
 from urllib.error import URLError
 
-from .market import Cancelled, Quote, RevolutMarket
+from .indicators import Metrics
+from .market import Cancelled, Quote, RevolutMarket, TradeBar
 from .rules import Context
 
 
@@ -40,6 +43,17 @@ class Portfolio:
         self.history = []
         self.days = {}
         self.fills = 0
+        self.metrics = {}  # interval in minutes -> symbol -> latest completed history
+        self.metrics_region = None
+
+    def complete_interval(self, minutes, end, bars, symbols):
+        previous = self.metrics.get(minutes, {})
+        current = {}
+        for symbol in symbols:
+            bar = bars.get(symbol) or TradeBar()
+            history = previous.get(symbol, Metrics())
+            current[symbol] = history.advance(end, minutes * 60, bar.close, bar.volume, bar.count)
+        self.metrics[minutes] = current
 
     def tick(self, stamp, quotes, strategy, log):
         closed = []
@@ -47,8 +61,15 @@ class Portfolio:
         buys, sells = {}, set()
         for symbol, quote in quotes.items():
             pos = self.positions.get(symbol)
+            active = pos.strategy if pos else strategy
+            minutes = active.graph.interval_minutes
+            metrics = self.metrics.get(minutes, {}).get(symbol, Metrics())
+            seconds = minutes * 60
+            if metrics.end != int(stamp // seconds) * seconds:
+                metrics = Metrics()
             ctx = Context(
-                symbol, stamp, quote.last, self.previous.get(symbol, quote.last), pos.entry if pos else 0
+                symbol, stamp, quote.last, self.previous.get(symbol, quote.last), pos.entry if pos else 0,
+                metrics,
             )
             if pos:
                 if pos.strategy.exit(ctx, pos.exits):
@@ -119,6 +140,41 @@ class Portfolio:
         }
 
 
+class LiveIndicators:
+    """Fetch complete trade pages off the quote thread. Publish only finished intervals."""
+
+    def __init__(self, executor, market, log):
+        self.executor = executor
+        self.market = market
+        self.log = log
+        self.pending = {}
+
+    def refresh(self, book, strategy, stamp, quotes):
+        active = {strategy, *(p.strategy for p in book.positions.values())}
+        intervals = {s.graph.interval_minutes for s in active if s.uses_metrics}
+        for minutes in book.metrics.keys() - intervals:
+            del book.metrics[minutes]
+        for minutes, (end, job) in list(self.pending.items()):
+            if not job.done():
+                continue
+            del self.pending[minutes]
+            try:
+                bars = job.result()
+            except (OSError, ValueError) as exc:
+                self.log("Warning", "Market", f"{minutes}-minute indicators unavailable: {exc}")
+                continue
+            if minutes in intervals:
+                book.complete_interval(minutes, end, bars.get(end, {}), quotes)
+        for minutes in sorted(intervals - self.pending.keys()):
+            seconds = minutes * 60
+            end = int(stamp // seconds) * seconds
+            histories = book.metrics.get(minutes, {})
+            if histories and next(iter(histories.values())).end == end:
+                continue
+            job = self.executor.submit(self.market.trade_bars, end - seconds, end, seconds)
+            self.pending[minutes] = end, job
+
+
 class Runner:
     def __init__(self, market_factory=RevolutMarket, ledger=None):
         self.events = Queue()
@@ -186,11 +242,24 @@ class Runner:
             self.emit("state", "Start")
 
     def _live(self, market, strategy, stamp, quotes):
+        region = getattr(market, "region", None)
+        if self.paper.metrics_region != region:
+            self.paper.metrics.clear()
+            self.paper.metrics_region = region
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="revo-indicators") as executor:
+            feed = LiveIndicators(executor, self.market_factory(self.cancel), self.log)
+            try:
+                self._live_quotes(market, strategy, stamp, quotes, feed)
+            finally:
+                self.cancel.set()
+
+    def _live_quotes(self, market, strategy, stamp, quotes, feed):
         last_stamp = self.paper.history[-1][0] if self.paper.history else 0
         last_save = time.monotonic()
         dirty = False
         while not self.cancel.is_set():
             if stamp > last_stamp:
+                feed.refresh(self.paper, strategy, stamp, quotes)
                 fills_before = self.paper.fills
                 closed = self.paper.tick(stamp, quotes, strategy, lambda m: self.log("Trade", "Paper", m))
                 dirty = True
@@ -210,24 +279,45 @@ class Runner:
         if self.ledger and dirty:
             self.ledger.save(self.paper)
 
-    def _validate(self, market, strategy, quotes, start, end):
-        book = Portfolio()
-        interval = 60 if end - start <= 31 * 86400 else 1440
+    def _replay_quotes(self, market, symbols, start, end, interval):
         by_time = {}
-        symbols = sorted(quotes)
         for i, symbol in enumerate(symbols, 1):
             if self.cancel.is_set():
                 raise Cancelled()
             self.emit("progress", f"Loading {symbol}  ·  {i}/{len(symbols)}")
             for stamp, price in market.history(symbol, start, end, interval):
                 by_time.setdefault(stamp, {})[symbol] = Quote(price, price, price)
-        if not by_time:
-            raise ValueError("Revolut X returned no candles for this period.")
         for stamp in sorted(by_time):
-            if self.cancel.is_set():
-                raise Cancelled()
-            book.tick(stamp, by_time[stamp], strategy, lambda message: None)
+            yield stamp, by_time[stamp]
+
+    def _validate(self, market, strategy, quotes, start, end):
+        book = Portfolio()
+        interval = 60 if end - start <= 31 * 86400 else 1440
+        if strategy.uses_metrics:
+            interval = strategy.graph.interval_minutes
+        seconds = interval * 60
+        symbols = sorted(quotes)
+        first_open = ceil(start / seconds) * seconds
+        trade_end = first_open
+        next_close = first_open + seconds
+        periods = 0
+        for page in range(first_open, int(end), 200 * seconds):
+            page_end = min(page + 200 * seconds, end)
+            for stamp, marks in self._replay_quotes(market, symbols, page, page_end, interval):
+                if self.cancel.is_set():
+                    raise Cancelled()
+                while strategy.uses_metrics and next_close <= stamp:
+                    if next_close > trade_end:
+                        chunk_start = next_close - seconds
+                        trade_end = min(end, chunk_start + max(seconds, 3600))
+                        bars = market.trade_bars(chunk_start, trade_end, seconds)
+                    book.complete_interval(interval, next_close, bars.get(next_close, {}), symbols)
+                    next_close += seconds
+                book.tick(stamp, marks, strategy, lambda message: None)
+                periods += 1
+        if not periods:
+            raise ValueError("Revolut X returned no candles for this period.")
         self.emit("portfolio", ("Validation", book.snapshot()))
         self.log(
-            "Info", "Validation", f"Completed {len(by_time)} candle periods with {book.fills} paper fills."
+            "Info", "Validation", f"Completed {periods} candle periods with {book.fills} paper fills."
         )

@@ -2,6 +2,7 @@ import math
 import tkinter as tk
 
 from ..graph import Edge
+from ..indicators import INTERVALS
 from . import theme as t
 
 
@@ -56,6 +57,11 @@ class Planner(tk.Frame):
         t.label(header, "Rule planner", 19, bold=True).pack(side="left")
         self.count = t.label(header, size=9, color=t.MUTED)
         self.count.pack(side="left", padx=14, anchor="s", pady=5)
+        self.interval = tk.IntVar(self, value=graph.interval_minutes)
+        t.label(header, "Indicators (min)", 9, t.MUTED).pack(side="left")
+        selector = tk.OptionMenu(header, self.interval, *INTERVALS, command=self.set_interval)
+        selector.configure(bg=t.CARD, fg=t.TEXT, highlightthickness=0, relief="flat")
+        selector.pack(side="left", padx=4)
         t.button(header, "Fit", self.fit, bg=t.CARD, padx=10).pack(side="right")
         t.button(header, "+", lambda: self.zoom(1.15), bg=t.CARD, width=3).pack(side="right", padx=(0, 2))
         t.button(header, "−", lambda: self.zoom(1 / 1.15), bg=t.CARD, width=3).pack(side="right", padx=(0, 2))
@@ -92,6 +98,10 @@ class Planner(tk.Frame):
         self.c.bind("<Button-3>", self.context)
         self.c.bind("<Delete>", lambda _: self.delete_selected())
         self.c.bind("<MouseWheel>", lambda e: self.zoom(1.12 if e.delta > 0 else 1 / 1.12, e.x, e.y))
+
+    def set_interval(self, value):
+        self.graph.interval_minutes = int(value)
+        self.changed()
 
     def build_tools(self):
         for area in (self.cats, self.list.body):

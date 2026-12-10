@@ -5,6 +5,8 @@ from dataclasses import asdict, dataclass, field
 from math import isfinite
 from uuid import uuid4
 
+from .indicators import INTERVALS, MetricUnavailable, fourier_parameters
+
 
 @dataclass
 class Node:
@@ -30,6 +32,7 @@ class Edge:
 class Graph:
     nodes: dict = field(default_factory=dict)
     edges: list = field(default_factory=list)
+    interval_minutes: int = 5
 
     def add(self, rule, x, y, defaults=None):
         inputs, settings = defaults or (rule.inputs, rule.settings)
@@ -67,11 +70,15 @@ class Graph:
         self.edges.append(edge)
 
     def dump(self):
-        return {"nodes": [asdict(n) for n in self.nodes.values()], "edges": [asdict(e) for e in self.edges]}
+        return {"nodes": [asdict(n) for n in self.nodes.values()], "edges": [asdict(e) for e in self.edges],
+                "interval_minutes": self.interval_minutes}
 
     @classmethod
     def load(cls, data, registry):
-        graph = cls()
+        interval = data.get("interval_minutes", 5)
+        if interval not in INTERVALS:
+            raise ValueError(f"Indicator interval in minutes must be one of {INTERVALS}")
+        graph = cls(interval_minutes=int(interval))
         for item in data["nodes"]:
             node = Node(**item)
             rule = registry[node.rule]
@@ -105,6 +112,9 @@ class Strategy:
     def __init__(self, graph, registry):
         self.graph = Graph.load(graph.dump(), registry)
         self.registry = registry.copy()
+        for node in self.graph.nodes.values():
+            if node.rule == "fourier_price":
+                fourier_parameters(*(node.settings[k] for k in ("Window", "Harmonics", "Horizon")))
         flow = {e.source: e.target for e in graph.edges if e.flow}
         self.wires = {(e.target, e.input): (e.source, e.output) for e in graph.edges if not e.flow}
         self.chains = []
@@ -120,6 +130,16 @@ class Strategy:
             self.chains.append((buys, sells))
         if not self.chains:
             raise ValueError("Place at least one buy rule on the planner.")
+        dependencies = {nid for chain in self.chains for checks in chain for nid in checks}
+        pending = list(dependencies)
+        while pending:
+            nid = pending.pop()
+            for name in graph.nodes[nid].values:
+                wire = self.wires.get((nid, name))
+                if wire and wire[0] not in dependencies:
+                    dependencies.add(wire[0])
+                    pending.append(wire[0])
+        self.uses_metrics = any(registry[graph.nodes[nid].rule].uses_metrics for nid in dependencies)
 
     def evaluator(self, ctx):
         cache = {}
@@ -134,14 +154,20 @@ class Strategy:
                         wire = self.wires.get((nid, name))
                         if wire:
                             values[name] = evaluate(wire[0])[1][wire[1]]
+                            if values[name] is None:
+                                raise MetricUnavailable()
                     outputs = {}
                     result = rule.check(ctx, values, node.settings.copy(), outputs)
                     if type(result) is not bool:
                         raise ValueError("check() must return a bool")
                     for name in rule.outputs:
+                        if rule.kind == "Math" and rule.uses_metrics and outputs[name] is None:
+                            continue
                         if not isfinite(outputs[name]):
                             raise ValueError(f"{name} must be a finite number")
                     cache[nid] = (result, outputs)
+                except MetricUnavailable:
+                    cache[nid] = (False, dict.fromkeys(rule.outputs))
                 except Exception as exc:
                     raise ValueError(f"{rule.name} on {ctx.symbol}: {exc}") from exc
             return cache[nid]

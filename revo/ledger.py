@@ -8,6 +8,7 @@ from datetime import date
 
 from .engine import Portfolio, Position
 from .graph import Graph, Strategy
+from .indicators import Metrics
 
 
 class PaperLedger:
@@ -29,6 +30,12 @@ class PaperLedger:
         book = Portfolio(data["initial"], data["stake"])
         book.cash, book.fills = data["cash"], data["fills"]
         book.previous, book.marks = data["previous"], data["marks"]
+        book.metrics_region = data.get("metrics_region")
+        for minutes, symbols in data.get("metrics", {}).items():
+            book.metrics[int(minutes)] = {
+                symbol: Metrics(end, int(minutes) * 60, tuple(prices), tuple(volumes), tuple(counts))
+                for symbol, (end, prices, volumes, counts) in symbols.items()
+            }
         book.history = [tuple(p) for p in data["history"]]
         book.days = {date.fromisoformat(k): v for k, v in data["days"].items()}
         strategies = [Strategy(Graph.load(graph, registry), registry) for graph in data["strategies"]]
@@ -60,6 +67,11 @@ class PaperLedger:
             "fills": book.fills,
             "previous": book.previous,
             "marks": book.marks,
+            "metrics": {
+                minutes: {s: (m.end, m.prices, m.volumes, m.transactions) for s, m in symbols.items()}
+                for minutes, symbols in book.metrics.items()
+            },
+            "metrics_region": book.metrics_region,
             "history": book.history,
             "days": {k.isoformat(): v for k, v in book.days.items()},
             "positions": positions,

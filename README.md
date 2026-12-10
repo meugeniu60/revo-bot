@@ -26,9 +26,34 @@ The paper account starts with **$10,000** and buys **$100 per position**, with a
 
 Live checks use the last trade price. Paper buys fill at the current ask and sells fill at the bid. Returns use portfolio equity marked at the bid. The funds chart shows uninvested cash. Day, week (Monday start), and month returns use UTC calendar boundaries. Click a position to follow its price from entry. The paper account and its charts are checkpointed in `.revo-paper.sqlite3` on fills, periodically, and when stopping.
 
-**File → Validation Run…** accepts a UTC start date and a duration. The worker downloads historical candles for currently quoted USD pairs and replays completed closes in timestamp order. Periods of up to 31 days use hourly candles. Longer periods use daily candles. Results appear under **Validation** in the regular Status tab. The **Paper** selector returns to the live account. The public endpoint's rate limit means a full-market run can take several minutes.
+**File → Validation Run…** accepts a UTC start date and a duration. The worker downloads historical candles for currently quoted USD pairs and replays completed closes in timestamp order. For strategies using quotes alone, periods of up to 31 days use hourly candles. Longer periods use daily candles. Results appear under **Validation** in the regular Status tab. The **Paper** selector returns to the live account. The public endpoint's rate limit means a full-market run can take several minutes.
 
 Validation uses the candle close for both sides of each simulated fill. Results exclude fees, slippage, and delisted markets absent from the current universe. A rule using the previous price compares consecutive observations, so its sampling period differs between live quotes and candle replay.
+
+## Market indicators
+
+Choose **Indicators (min)** in the planner to set the strategy's UTC interval (1, 5, 15, 60 or 1440 minutes, default 5). Drag the following blocks from **Math** and wire their numeric outputs into a rule. The first, second and third derivatives use elapsed seconds.
+
+| Block | Outputs |
+| --- | --- |
+| Price derivatives | Backward differences of the last execution price, in USD/s, USD/s² and USD/s³. |
+| Volume derivatives | Base units traded per second, followed by the first and second differences of that rate per second. |
+| Transaction derivatives | Executed market trades per second, followed by the first and second differences of that rate per second. |
+| Fourier price | **Approximation** reconstructs the most recent close. **Prediction** projects the same fitted trend and harmonics forward. Both outputs are in USD. |
+
+Fourier settings are whole numbers. **Window** selects 4–256 closes (default 32). **Harmonics** selects the lowest frequency bins, from 1 through half the window rounded down (default 3). **Horizon** selects 1–256 intervals ahead (default 1). The model fits a straight line, applies a discrete Fourier transform to the residuals, and evaluates the retained components at the requested time. With the defaults the window covers 160 minutes and the forecast looks ahead five minutes.
+
+Live and validation runs aggregate regional public executions by trade ID into completed intervals. A fully observed quiet interval contributes zero volume and transactions and carries forward the last known close. A coverage gap restarts warm-up. On a cold start, price derivatives need two, three or four known closes, and Fourier needs its full window. Each check waits only for the outputs it consumes. Paper checkpoints retain the rolling history. Validation starts with fresh history and uses the strategy's interval for execution candles when a connected rule uses metrics. Long validation periods can take time to download all trade pages.
+
+Custom buy and sell rules can request the same data. Newly generated rules already set `"uses_metrics": True` in `RULE`. Add that entry when updating an older plug-in, or set it to `False` for a rule that uses quotes alone. For example, a buy rule can require both a positive forecast and increasing trading activity:
+
+```python
+def check(ctx, inputs, settings, outputs):
+    fitted, forecast = ctx.metrics.fourier(window=32, harmonics=3, horizon=1)
+    return forecast > ctx.price and ctx.metrics.derivative("transactions", 2) > 0
+```
+
+`derivative(series, order)` accepts `"price"`, `"volume"` or `"transactions"` and orders 1–3. During warm-up, an unavailable scalar skips the dependent check. Use `ctx.metrics.derivatives(series)` to inspect all three orders individually, with `None` for each unavailable value.
 
 ## Extend and test
 

@@ -21,6 +21,14 @@ class Quote:
     ask: float
 
 
+@dataclass
+class TradeBar:
+    volume: float = 0.0
+    count: int = 0
+    close: float | None = None
+    last_trade: tuple = ()
+
+
 class RevolutMarket:
     def __init__(self, cancel):
         self.cancel = cancel
@@ -80,3 +88,40 @@ class RevolutMarket:
                 ):
                     yield opened + step, price
             cursor = boundary
+
+    def trade_bars(self, start, end, seconds):
+        """Aggregate a fully paged [start, end) UTC range of at most one day."""
+        if not 0 < end - start <= 86400:
+            raise ValueError("A trade history request must span at most one day")
+        params = dict(start_date=int(start * 1000), end_date=int(end * 1000) - 1, limit=100)
+        bars, seen_trades, cursors = {}, set(), set()
+        while True:
+            response = self.request("trades/all", **params)
+            for trade in response["data"]:
+                stamp = int(trade["timestamp"])
+                if not params["start_date"] <= stamp <= params["end_date"] or trade["region"] != self.region:
+                    continue
+                symbol = trade["symbol"].replace("-", "/")
+                trade_id = trade["id"]
+                identity = (symbol, trade_id)
+                if not symbol.endswith("/USD") or identity in seen_trades:
+                    continue
+                price, quantity = float(trade["price"]), float(trade["quantity"])
+                if not (math.isfinite(price) and price > 0 and math.isfinite(quantity) and quantity > 0):
+                    raise ValueError(f"Invalid public trade for {symbol}")
+                seen_trades.add(identity)
+                closed = (stamp // (seconds * 1000) + 1) * seconds
+                bar = bars.setdefault(closed, {}).setdefault(symbol, TradeBar())
+                bar.volume += quantity
+                bar.count += 1
+                # The API timestamps have millisecond resolution. Break exact ties consistently.
+                if (stamp, trade_id) > bar.last_trade:
+                    bar.last_trade = (stamp, trade_id)
+                    bar.close = price
+            cursor = response["metadata"].get("next_cursor")
+            if not cursor:
+                return bars
+            if cursor in cursors:
+                raise ValueError("Repeated cursor in public trade history")
+            params["cursor"] = cursor
+            cursors.add(cursor)
