@@ -241,8 +241,6 @@ def load_rules(folder):
             rule = Rule(**data["RULE"], check=data["check"])
             if rule.key in registry or rule.kind not in ("Buy", "Sell"):
                 raise ValueError("Invalid or duplicate rule key")
-            if rule.kind == "Sell" and (rule.inputs or rule.outputs):
-                raise ValueError("Sell rules only accept settings")
             if not callable(rule.check):
                 raise ValueError("The check must be a function")
             registry[rule.key] = rule
@@ -256,8 +254,8 @@ def create_rule(folder, name, kind, inputs, outputs, registry):
     key = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
     if not key or key in registry or any(r.name.casefold() == name.casefold() for r in registry.values()):
         raise ValueError("Choose a unique rule name containing letters or numbers.")
-    if kind not in ("Buy", "Sell") or (kind == "Sell" and (inputs or outputs)):
-        raise ValueError("Sell rules have no numeric ports.")
+    if kind not in ("Buy", "Sell"):
+        raise ValueError("Error Wrong Rule Type")
     for ports in (inputs, outputs):
         if any(not p.strip() for p in ports) or len(ports) != len(set(ports)):
             raise ValueError("Give each port on the same side a unique, nonempty name.")

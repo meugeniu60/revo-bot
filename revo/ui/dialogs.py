@@ -76,17 +76,6 @@ class NewRule(Dialog):
             anchor="w", pady=6
         )
 
-        def change(*_):
-            for count, spin, names in portrows:
-                enabled = kind.get() == "Buy"
-                if not enabled:
-                    count.set("0")
-                    names.delete(0, "end")
-                for w in (spin, names):
-                    w.configure(state="normal" if enabled else "disabled")
-
-        kind.bind("<<ComboboxSelected>>", change)
-
         def submit():
             ports = []
             for count, _, names in portrows:
