@@ -2,6 +2,7 @@ import math
 import tkinter as tk
 
 from ..graph import Edge
+from ..indicators import INTERVALS
 from . import theme as t
 
 
@@ -56,6 +57,11 @@ class Planner(tk.Frame):
         t.label(header, "Rule planner", 19, bold=True).pack(side="left")
         self.count = t.label(header, size=9, color=t.MUTED)
         self.count.pack(side="left", padx=14, anchor="s", pady=5)
+        self.interval = tk.IntVar(self, value=graph.interval_minutes)
+        t.label(header, "Indicators (min)", 9, t.MUTED).pack(side="left")
+        selector = tk.OptionMenu(header, self.interval, *INTERVALS, command=self.set_interval)
+        selector.configure(bg=t.CARD, fg=t.TEXT, highlightthickness=0, relief="flat")
+        selector.pack(side="left", padx=4)
         t.button(header, "Fit", self.fit, bg=t.CARD, padx=10).pack(side="right")
         t.button(header, "+", lambda: self.zoom(1.15), bg=t.CARD, width=3).pack(side="right", padx=(0, 2))
         t.button(header, "−", lambda: self.zoom(1 / 1.15), bg=t.CARD, width=3).pack(side="right", padx=(0, 2))
@@ -93,22 +99,26 @@ class Planner(tk.Frame):
         self.c.bind("<Delete>", lambda _: self.delete_selected())
         self.c.bind("<MouseWheel>", lambda e: self.zoom(1.12 if e.delta > 0 else 1 / 1.12, e.x, e.y))
 
+    def set_interval(self, value):
+        self.graph.interval_minutes = int(value)
+        self.changed()
+
     def build_tools(self):
         for area in (self.cats, self.list.body):
             for child in area.winfo_children():
                 child.destroy()
-        for kind, title in (("Buy", "Buy rules"), ("Sell", "Sell rules"), ("Math", "Math")):
+        for kind in ("Buy", "Sell", "Math", "Variables"):
             active = self.category == kind
             t.button(
                 self.cats,
-                title,
+                kind,
                 lambda k=kind: self.change_category(k),
                 bg=t.CARD if active else t.PANEL,
                 color=t.COLORS[kind] if active else t.MUTED,
                 pady=5,
             ).pack(side="left", expand=True, fill="x", padx=1)
         for rule in self.registry.values():
-            if rule.kind != self.category:
+            if rule.kind != self.category or not rule.listed:
                 continue
             box = t.frame(self.list.body, t.CARD, highlightthickness=1, highlightbackground=t.LINE)
             box.pack(fill="x", padx=(12, 4), pady=(0, 8))
@@ -134,6 +144,8 @@ class Planner(tk.Frame):
             if rule.key in self.open_defaults:
                 for values in defaults:
                     for key, value in values.items():
+                        if values is defaults[0] and rule.input_types.get(key, "scalar") != "scalar":
+                            continue
                         row = t.frame(box, t.CARD)
                         row.pack(fill="x", padx=12, pady=(0, 7))
                         t.label(row, key, 9).pack(side="left")
@@ -176,7 +188,7 @@ class Planner(tk.Frame):
         r = self.registry[n.rule]
         return (
             62
-            + (25 if r.kind != "Math" else 0)
+            + (25 if r.kind in ("Buy", "Sell") else 0)
             + max(len(r.inputs), len(r.outputs)) * 30
             + (len(n.settings) * 28 if n.expanded else 0)
         )
@@ -238,13 +250,19 @@ class Planner(tk.Frame):
         for e in self.graph.edges:
             start = self.ports[(e.source, "out", e.output, e.flow)]
             end = self.ports[(e.target, "in", e.input, e.flow)]
-            item = self.wire(start, end)
+            item = self.wire(start, end, self.port_color((e.source, "out", e.output, e.flow)))
             self.actions[item] = ("edge", e)
             self.c.tag_lower(item, "node")
         self.count.configure(text=f"{len(self.graph.nodes)} blocks   /   {len(self.graph.edges)} connections")
         self.percent.configure(text=f"{self.scale:.0%}")
 
-    def wire(self, start, end):
+    def port_color(self, key, scalar=t.RED):
+        nid, side, name, flow = key
+        rule = self.registry[self.graph.nodes[nid].rule]
+        types = rule.input_types if side == "in" else rule.output_types
+        return scalar if flow else {"series": t.BLUE, "harmonics": t.PURPLE}.get(types.get(name), scalar)
+
+    def wire(self, start, end, color=t.RED):
         x, y = start
         X, Y = end
         bend = max(34 * self.scale, abs(X - x) * 0.48)
@@ -267,9 +285,9 @@ class Planner(tk.Frame):
                 X,
                 Y,
             ]
-            return self.c.create_line(*points, smooth=True, splinesteps=20, fill=t.RED, width=2)
+            return self.c.create_line(*points, smooth=True, splinesteps=20, fill=color, width=2)
         return self.c.create_line(
-            x, y, x + bend, y, X - bend, Y, X, Y, smooth="raw", splinesteps=32, fill=t.RED, width=2
+            x, y, x + bend, y, X - bend, Y, X, Y, smooth="raw", splinesteps=32, fill=color, width=2
         )
 
     def draw_node(self, n):
@@ -311,7 +329,7 @@ class Planner(tk.Frame):
         action(
             self.c.create_rectangle(x + 1, y + 1, x + 4 * s, y + 45 * s, fill=color, outline="", tags="node")
         )
-        words(13, 14, r.kind.upper() + (" RULE" if r.kind != "Math" else ""), 10, color, bold=True, mono=True)
+        words(13, 14, r.kind.upper() + (" RULE" if r.kind in ("Buy", "Sell") else ""), 10, color, bold=True, mono=True)
         words(13, 33, r.name, 15, bold=True)
         words(self.WIDTH - 16, 23, "▴" if n.expanded else "▾", 16, t.MUTED, "center", cmd=("toggle", n.id))
         action(self.c.create_line(x + 1, y + 47 * s, x + w - 1, y + 47 * s, fill=t.LINE, tags="node"))
@@ -341,14 +359,14 @@ class Planner(tk.Frame):
                     px + radius,
                     py + radius,
                     fill=t.CARD,
-                    outline=color,
+                    outline=self.port_color(key, color),
                     width=2,
                     tags="node",
                 )
             action(item, ("port", key))
 
         dy = 65
-        if r.kind != "Math":
+        if r.kind in ("Buy", "Sell"):
             port("in", "", True, dy)
             port("out", "", True, dy)
             words(12, dy, "Check" if r.kind == "Buy" else "Exit", 11, t.MUTED)
@@ -361,7 +379,7 @@ class Planner(tk.Frame):
             row = dy + i * 30
             port("in", name, False, row)
             words(12, row, name, 11, t.MUTED)
-            if n.expanded and not any(
+            if n.expanded and r.input_types.get(name, "scalar") == "scalar" and not any(
                 not e.flow and e.target == n.id and e.input == name for e in self.graph.edges
             ):
                 self.number(n.values, name, x + 93 * s, y + row * s, s)
@@ -423,7 +441,7 @@ class Planner(tk.Frame):
             self.draw()
         elif mode == "port":
             self.c.delete("preview")
-            item = self.wire(self.ports[args[0]], (e.x, e.y))
+            item = self.wire(self.ports[args[0]], (e.x, e.y), self.port_color(args[0]))
             self.c.addtag_withtag("preview", item)
 
     def release(self, e):

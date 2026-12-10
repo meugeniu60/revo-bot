@@ -5,6 +5,7 @@ import math
 import os
 import time
 from dataclasses import dataclass
+from threading import Lock
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
@@ -21,19 +22,37 @@ class Quote:
     ask: float
 
 
+@dataclass
+class TradeBar:
+    volume: float = 0.0
+    count: int = 0
+    close: float | None = None
+    last_trade: tuple = ()
+
+
 class RevolutMarket:
     def __init__(self, cancel):
         self.cancel = cancel
         self.region = os.environ.get("REVO_REGION", "EEA")
         self.next_request = 0.0
+        self.rate_lock = Lock()
+
+    def wait_for_request(self):
+        while not self.cancel.is_set():
+            with self.rate_lock:
+                now = time.monotonic()
+                delay = self.next_request - now
+                if delay <= 0:
+                    self.next_request = now + 1.05
+                    return
+            self.cancel.wait(delay)
+        raise Cancelled()
 
     def request(self, path, **params):
         query = urlencode(dict(region=self.region, **params))
         url = f"https://revx.revolut.com/api/1.0/public/{path}?{query}"
         for attempt in range(3):
-            if self.cancel.wait(max(0, self.next_request - time.monotonic())):
-                raise Cancelled()
-            self.next_request = time.monotonic() + 1.05
+            self.wait_for_request()
             try:
                 with urlopen(Request(url, headers={"User-Agent": "RevoStudio/1"}), timeout=10) as response:
                     return json.load(response)
@@ -41,7 +60,8 @@ class RevolutMarket:
                 if exc.code != 429 or attempt == 2:
                     raise
                 delay = float(exc.headers.get("Retry-After", "1000")) / 1000
-                self.next_request = time.monotonic() + max(1.05, delay)
+                with self.rate_lock:
+                    self.next_request = max(self.next_request, time.monotonic() + max(1.05, delay))
 
     def quotes(self):
         data = self.request("tickers")
@@ -80,3 +100,40 @@ class RevolutMarket:
                 ):
                     yield opened + step, price
             cursor = boundary
+
+    def trade_bars(self, start, end, seconds):
+        """Aggregate a fully paged [start, end) UTC range of at most one day."""
+        if not 0 < end - start <= 86400:
+            raise ValueError("A trade history request must span at most one day")
+        params = dict(start_date=int(start * 1000), end_date=int(end * 1000) - 1, limit=100)
+        bars, seen_trades, cursors = {}, set(), set()
+        while True:
+            response = self.request("trades/all", **params)
+            for trade in response["data"]:
+                stamp = int(trade["timestamp"])
+                if not params["start_date"] <= stamp <= params["end_date"] or trade["region"] != self.region:
+                    continue
+                symbol = trade["symbol"].replace("-", "/")
+                trade_id = trade["id"]
+                identity = (symbol, trade_id)
+                if not symbol.endswith("/USD") or identity in seen_trades:
+                    continue
+                price, quantity = float(trade["price"]), float(trade["quantity"])
+                if not (math.isfinite(price) and price > 0 and math.isfinite(quantity) and quantity > 0):
+                    raise ValueError(f"Invalid public trade for {symbol}")
+                seen_trades.add(identity)
+                closed = (stamp // (seconds * 1000) + 1) * seconds
+                bar = bars.setdefault(closed, {}).setdefault(symbol, TradeBar())
+                bar.volume += quantity
+                bar.count += 1
+                # The API timestamps have millisecond resolution. Break exact ties consistently.
+                if (stamp, trade_id) > bar.last_trade:
+                    bar.last_trade = (stamp, trade_id)
+                    bar.close = price
+            cursor = response["metadata"].get("next_cursor")
+            if not cursor:
+                return bars
+            if cursor in cursors:
+                raise ValueError("Repeated cursor in public trade history")
+            params["cursor"] = cursor
+            cursors.add(cursor)
