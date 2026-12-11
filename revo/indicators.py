@@ -150,7 +150,7 @@ class Metrics:
             prices = (*prices, close)[-MAX_WINDOW:]
         return Metrics(
             end, seconds, prices, (*previous.volumes, volume)[-MAX_WINDOW:],
-            (*previous.transactions, count)[-MAX_WINDOW:]
+            (*previous.transactions, count)[-MAX_WINDOW:] if count is not None else ()
         )
 
     def derivatives(self, series):

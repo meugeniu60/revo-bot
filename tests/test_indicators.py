@@ -130,7 +130,7 @@ class IndicatorTests(unittest.TestCase):
         quotes = {"A/USD": Quote(100, 100, 100)}
         bars = {60: {"A/USD": TradeBar(2, 1, 99)}, 120: {"A/USD": TradeBar(4, 2, 105)}}
         market = Mock()
-        market.history.return_value = [(120, 105), (60, 99), (180, 105)]
+        market.history.return_value = [(120, 105, 4), (60, 99, 2), (180, 105, 0)]
         market.trade_bars.return_value = bars
         Runner()._validate(market, strategy, quotes, 0, 180)
         replay = observations.copy()
@@ -150,7 +150,9 @@ class IndicatorTests(unittest.TestCase):
             job.set_result(bars)
             feed.refresh(book, strategy, end, quotes)
             book.tick(end, quotes, strategy, lambda _: None)
-        self.assertEqual(observations, replay)
+        self.assertEqual([row[:2] for row in observations], [row[:2] for row in replay])
+        self.assertTrue(all(row[2] == (None, None, None) for row in replay))
+        market.trade_bars.assert_not_called()
         with tempfile.TemporaryDirectory() as folder:
             ledger = PaperLedger(Path(folder) / "account.sqlite3")
             ledger.load(rules)

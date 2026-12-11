@@ -13,6 +13,7 @@ from urllib.error import URLError
 from .indicators import Metrics
 from .market import Cancelled, Quote, RevolutMarket, TradeBar
 from .rules import Context
+from .validation import ValidationSettings, ValidationProgress
 
 
 def append_point(series, point):
@@ -33,16 +34,11 @@ class Position:
     prices: list
 
 
-class Portfolio:
-    def __init__(self, cash=10_000.0, stake=100.0):
-        self.initial = self.cash = cash
-        self.stake = stake
+class EvaluationBook:
+    def __init__(self):
         self.positions = {}
         self.previous = {}
         self.marks = {}
-        self.history = []
-        self.days = {}
-        self.fills = 0
         self.metrics = {}  # interval in minutes -> symbol -> latest completed history
         self.metrics_region = None
 
@@ -55,8 +51,7 @@ class Portfolio:
             current[symbol] = history.advance(end, minutes * 60, bar.close, bar.volume, bar.count)
         self.metrics[minutes] = current
 
-    def tick(self, stamp, quotes, strategy, log):
-        closed = []
+    def evaluate(self, stamp, quotes, strategy):
         # Evaluate first so a faulty custom check cannot leave a half-applied tick.
         buys, sells = {}, set()
         for symbol, quote in quotes.items():
@@ -79,6 +74,21 @@ class Portfolio:
                 exits = strategy.entry(ctx)
                 if exits is not None:
                     buys[symbol] = exits
+        return buys, sells
+
+
+class Portfolio(EvaluationBook):
+    def __init__(self, cash=10_000.0, stake=100.0):
+        super().__init__()
+        self.initial = self.cash = cash
+        self.stake = stake
+        self.history = []
+        self.days = {}
+        self.fills = 0
+
+    def tick(self, stamp, quotes, strategy, log):
+        closed = []
+        buys, sells = self.evaluate(stamp, quotes, strategy)
         if not self.history:
             self.history.append((stamp, self.cash, self.cash))
         for symbol, quote in sorted(quotes.items()):
@@ -139,6 +149,55 @@ class Portfolio:
                 for s, p in self.positions.items()
             },
         }
+
+
+class ValidationPortfolio(EvaluationBook):
+    """One R per entry, without a cash budget or reinvestment of returns."""
+
+    def __init__(self, settings=None):
+        super().__init__()
+        self.settings = settings or ValidationSettings()
+        self.closed = 0
+        self.closed_multipliers = []
+        self.buy_fees = self.sell_fees = 0.0
+        self.realized_r = 0.0
+        self.history = []
+
+    def tick(self, stamp, quotes, strategy):
+        buys, sells = self.evaluate(stamp, quotes, strategy)
+        if not self.history:
+            self.history.append((stamp, 0.0))
+        for symbol, quote in sorted(quotes.items()):
+            self.previous[symbol] = quote.last
+            self.marks[symbol] = quote.bid
+            pos = self.positions.get(symbol)
+            if pos:
+                if symbol in sells:
+                    multiplier = quote.bid / pos.entry
+                    proceeds, fee = self.settings.sale(multiplier)
+                    self.realized_r += proceeds / self.settings.risk - 1
+                    self.sell_fees += fee
+                    self.closed_multipliers.append(multiplier)
+                    self.closed += 1
+                    del self.positions[symbol]
+            elif symbol in buys:
+                fee = self.settings.buy_fee
+                self.positions[symbol] = Position(
+                    symbol, stamp, quote.ask, (1 - fee / self.settings.risk) / quote.ask,
+                    buys[symbol], strategy, [],
+                )
+                self.buy_fees += fee
+        append_point(self.history, (stamp, self.realized_r))
+
+    def snapshot(self, include_trades=True):
+        unrealized = sum(p.units * self.marks[s] - 1 for s, p in self.positions.items())
+        result = dict(active=len(self.positions), closed=self.closed, realized_r=self.realized_r,
+                      unrealized_r=unrealized, history=self.history.copy(),
+                      buy_fees=self.buy_fees, sell_fees=self.sell_fees)
+        if include_trades:
+            result["closed_multipliers"] = self.closed_multipliers.copy()
+            result["active_multipliers"] = [self.marks[s] / p.entry for s, p in self.positions.items()]
+        return result
 
 
 class LiveIndicators:
@@ -205,11 +264,11 @@ class Runner:
     def log(self, level, source, message):
         self.emit("log", (level, source, message))
 
-    def start(self, strategy, period=None):
+    def start(self, strategy, period=None, settings=None):
         if self.thread and self.thread.is_alive():
             raise ValueError("A run is already active.")
         self.cancel = Event()
-        self.thread = Thread(target=self._work, args=(strategy, period), daemon=True, name="revo-worker")
+        self.thread = Thread(target=self._work, args=(strategy, period, settings), daemon=True, name="revo-worker")
         self.emit("state", "Initializing...")
         self.thread.start()
 
@@ -217,25 +276,38 @@ class Runner:
         self.cancel.set()
         self.emit("state", "Cleaning up...")
 
-    def _work(self, strategy, period):
+    def _work(self, strategy, period, settings=None):
+        progress = ValidationProgress(self.emit) if period else None
         try:
+            if progress:
+                progress.update(force=True)
             market = self.market_factory(self.cancel)
             if self.ledger and not period:
                 self.paper = self.ledger.load(strategy.registry)
                 self.emit("portfolio", ("Paper", self.paper.snapshot()))
             self.log("Info", "Market", "Connecting to Revolut X.")
-            stamp, quotes = market.quotes()
-            if self.cancel.is_set():
-                raise Cancelled()
-            self.log("Info", "Market", f"Received {len(quotes)} USD markets.")
-            self.emit("state", "Stop")
             if period:
-                self._validate(market, strategy, quotes, *period)
+                symbols = market.symbols()
+                if self.cancel.is_set():
+                    raise Cancelled()
+                self.log("Info", "Market", f"Loading candle history for {len(symbols)} USD markets.")
+                self.emit("state", "Stop")
+                self._validate(market, strategy, symbols, *period, settings=settings, progress=progress)
+                self.emit("validation_end", ("Completed", "Validation complete"))
             else:
+                stamp, quotes = market.quotes()
+                if self.cancel.is_set():
+                    raise Cancelled()
+                self.log("Info", "Market", f"Received {len(quotes)} USD markets.")
+                self.emit("state", "Stop")
                 self._live(market, strategy, stamp, quotes)
         except Cancelled:
+            if period:
+                self.emit("validation_end", ("Cancelled", "Cancelled — results are partial"))
             self.log("Info", "Engine", "Run cancelled.")
         except Exception as exc:
+            if period:
+                self.emit("validation_end", ("Failed", str(exc)))
             self.log("Error", "Engine", str(exc))
         finally:
             self.emit("state", "Cleaning up...")
@@ -281,65 +353,97 @@ class Runner:
         if self.ledger and dirty:
             self.ledger.save(self.paper)
 
-    def _replay_quotes(self, market, symbols, start, end, interval):
+    def _replay_quotes(self, market, symbols, start, end, interval, loaded=None, with_volume=False):
         by_time = {}
         for i, symbol in enumerate(symbols, 1):
             if self.cancel.is_set():
                 raise Cancelled()
-            self.emit("progress", f"Loading {symbol}  ·  {i}/{len(symbols)}")
-            for stamp, price in market.history(symbol, start, end, interval):
-                by_time.setdefault(stamp, {})[symbol] = Quote(price, price, price)
+            if loaded:
+                loaded(i - 1, f"Loading {symbol} · {i}/{len(symbols)} markets")
+            options = {"with_volume": True} if with_volume else {}
+            for candle in market.history(symbol, start, end, interval, **options):
+                stamp, price = candle[:2]
+                if start < stamp <= end:
+                    by_time.setdefault(stamp, {})[symbol] = candle
+            if loaded:
+                loaded(i, f"Loaded {symbol} · {i}/{len(symbols)} markets")
         for stamp in sorted(by_time):
-            yield stamp, by_time[stamp]
+            candles = by_time[stamp]
+            marks = {symbol: Quote(row[1], row[1], row[1]) for symbol, row in candles.items()}
+            bars = {symbol: TradeBar(row[2], None, row[1]) for symbol, row in candles.items()} if with_volume else {}
+            yield stamp, marks, bars
 
-    def _validate(self, market, strategy, quotes, start, end):
-        book = Portfolio()
-        interval = 60 if end - start <= 31 * 86400 else 1440
-        if strategy.uses_metrics:
-            interval = strategy.graph.interval_minutes
-        seconds = interval * 60
-        symbols = sorted(quotes)
-        first_open = ceil(start / seconds) * seconds
+    def _validate(self, market, strategy, symbols, start, end, settings=None, progress=None):
+        book = ValidationPortfolio(settings)
+        progress = progress or ValidationProgress(self.emit)
+        self.emit("validation_book", book.snapshot())
+        try:
+            self._run_validation(market, strategy, symbols, start, end, book, progress)
+        finally:
+            # Keep the last fully applied tick even on cancellation or a rule failure.
+            self.emit("validation_book", book.snapshot())
+
+    def _run_validation(self, market, strategy, symbols, start, end, book, progress):
+        execution = strategy.graph.interval_minutes if strategy.uses_metrics else (
+            60 if end - start <= 31 * 86400 else 1440
+        )
         intervals = sorted(strategy.metric_intervals)
-        # Every requested boundary must land on a base bucket, including e.g. 2- and 3-minute sources.
-        base = gcd(*intervals) * 60 if intervals else seconds
-        trade_end = ceil(start / base) * base
-        next_close = trade_end + base
-        first_full = {m: (ceil(start / (m * 60)) + 1) * m * 60 for m in intervals}
+        common = gcd(execution, *intervals)
+        interval = max(m for m in (1, 5, 15, 30, 60, 240, 1440) if common % m == 0)
+        seconds = interval * 60
+        symbols = sorted(symbols)
+        first_open = ceil(start / seconds) * seconds
         totals = {m: {} for m in intervals}
         periods = 0
+        last_snapshot = time.monotonic()
+        run_duration = max(1, end - first_open)
+        if intervals:
+            self.log("Warning", "Validation", "Candle replay provides price and volume only. "
+                     "Transaction-count inputs are unavailable; dependent checks are skipped.")
         for page in range(first_open, int(end), 200 * seconds):
             page_end = min(page + 200 * seconds, end)
-            for stamp, marks in self._replay_quotes(market, symbols, page, page_end, interval):
+            offset = (page - first_open) / run_duration
+            weight = (page_end - page) / run_duration
+
+            def loaded(count, message):
+                progress.update(offset + weight * 0.5 * count / max(1, len(symbols)), message)
+
+            for stamp, marks, bars in self._replay_quotes(
+                market, symbols, page, page_end, interval, loaded, bool(intervals)
+            ):
                 if self.cancel.is_set():
                     raise Cancelled()
-                while strategy.uses_metrics and next_close <= stamp:
-                    if next_close > trade_end:
-                        chunk_start = next_close - base
-                        trade_end = min(end, chunk_start + base * max(1, 3600 // base))
-                        bars = market.trade_bars(chunk_start, trade_end, base)
-                    bucket = bars.get(next_close, {})
-                    for minutes in intervals:
-                        duration = minutes * 60
-                        if next_close <= first_full[minutes] - duration:
-                            continue
-                        if duration == base:
-                            book.complete_interval(minutes, next_close, bucket, symbols)
-                            continue
-                        for symbol, bar in bucket.items():
-                            total = totals[minutes].setdefault(symbol, TradeBar())
-                            total.count += bar.count
-                            total.volume += bar.volume
-                            total.close = bar.close
-                        if next_close % duration == 0:
-                            book.complete_interval(minutes, next_close, totals[minutes], symbols)
-                            totals[minutes] = {}
-                    next_close += base
-                book.tick(stamp, marks, strategy, lambda message: None)
-                periods += 1
+                for minutes in intervals:
+                    duration = minutes * 60
+                    boundary = ceil(stamp / duration) * duration
+                    completed = {}
+                    for symbol, bar in bars.items():
+                        old_boundary, count, volume = totals[minutes].get(symbol, (0, 0, 0.0))
+                        if old_boundary != boundary:
+                            count, volume = 0, 0.0
+                        count, volume = count + 1, volume + bar.volume
+                        totals[minutes][symbol] = (boundary, count, volume)
+                        # Require every source candle; gaps are not zero-volume candles.
+                        if stamp == boundary and count == duration // seconds:
+                            completed[symbol] = TradeBar(volume, None, bar.close)
+                    if stamp == boundary:
+                        book.complete_interval(minutes, stamp, completed, completed)
+                if stamp % (execution * 60) == 0 and stamp >= first_open + execution * 60:
+                    book.tick(stamp, marks, strategy)
+                    periods += 1
+                replayed = (stamp - page) / (page_end - page)
+                progress.update(offset + weight * (0.5 + 0.5 * replayed),
+                                "Replaying " + datetime.fromtimestamp(stamp, timezone.utc).strftime("%Y-%m-%d %H:%M UTC"))
+                if time.monotonic() - last_snapshot >= 0.5:
+                    self.emit("validation_book", book.snapshot(include_trades=False))
+                    last_snapshot = time.monotonic()
+            progress.update(offset + weight, force=True)
+            self.emit("validation_book", book.snapshot(include_trades=False))
+        if self.cancel.is_set():
+            raise Cancelled()
         if not periods:
             raise ValueError("Revolut X returned no candles for this period.")
-        self.emit("portfolio", ("Validation", book.snapshot()))
         self.log(
-            "Info", "Validation", f"Completed {periods} candle periods with {book.fills} paper fills."
+            "Info", "Validation", f"Completed {periods} candle periods: {book.closed} closed positions, "
+            f"{len(book.positions)} active, {book.realized_r:+.4f} R realized."
         )

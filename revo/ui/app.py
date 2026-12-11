@@ -10,10 +10,12 @@ from ..engine import Portfolio, Runner
 from ..graph import Graph, Strategy
 from ..ledger import PaperLedger
 from ..rules import create_rule, load_rules
+from ..validation import ValidationSettings
 from . import theme as t
 from .dialogs import NewRule, Validation
 from .planner import Planner
 from .portfolio import PositionView, Status
+from .validation import ValidationView
 
 
 class Console(tk.Frame):
@@ -138,6 +140,7 @@ class Studio:
         self.empty = t.label(self.host, "Open a tab from View", 12, t.MUTED)
         self.planner = Planner(self.host, self.graph, self.registry, self.changed, self.report, self.new_rule)
         self.status = Status(self.host, self.open_position, self.select_mode)
+        self.validation = None
         self.views = {"Rule planner": self.planner, "Status": self.status}
         self.visible = list(self.views)
         self.panels = {k: tk.BooleanVar(root, value=True) for k in ("Bot control", "Console", "Toolbox")}
@@ -354,9 +357,7 @@ class Studio:
 
     def update_book(self, name, book):
         self.books[name] = book
-        self.select_mode(name if name == "Validation" else self.mode)
-        if name == "Validation":
-            self.select_tab("Status")
+        self.select_mode(self.mode)
         for view in self.views.values():
             if isinstance(view, PositionView) and view.mode == name:
                 position = book["positions"].get(view.symbol)
@@ -371,18 +372,30 @@ class Studio:
                 "Validation run", "Stop the current run before starting validation.", parent=self.root
             )
             return
-        Validation(self.root, lambda period: self.begin(period))
+        Validation(self.root, self.begin)
 
-    def begin(self, period=None):
+    def begin(self, period=None, settings=None):
         strategy = Strategy(self.graph, self.registry)
-        self.runner.start(strategy, period)
+        settings = settings or ValidationSettings()
+        self.runner.start(strategy, period, settings)
         self.set_state("Initializing...")
         if period:
-            self.select_tab("Status")
+            if self.validation is None:
+                self.validation = ValidationView(self.host, self.stop_validation)
+                self.views["Validation"] = self.validation
+            self.validation.begin(period, settings)
+            self.select_tab("Validation")
             self.indicator.configure(text="●  Loading history")
         else:
             self.started_paper = True
             self.select_mode("Paper")
+
+    def stop_validation(self):
+        if self.validation and self.validation.running:
+            self.runner.stop()
+            self.validation.phase.configure(text="Stopping validation…")
+            self.validation.stop_button.configure(state="disabled")
+            self.set_state("Cleaning up...")
 
     def action(self):
         if self.state == "Start":
@@ -391,8 +404,11 @@ class Studio:
             except ValueError as exc:
                 self.report(str(exc))
         elif self.state == "Stop":
-            self.runner.stop()
-            self.set_state("Cleaning up...")
+            if self.validation and self.validation.running:
+                self.stop_validation()
+            else:
+                self.runner.stop()
+                self.set_state("Cleaning up...")
 
     def set_state(self, state):
         self.state = state
@@ -432,6 +448,13 @@ class Studio:
                 self.update_book(*value)
             elif kind == "preview" and not self.started_paper:
                 self.update_book("Paper", value)
+            elif kind == "validation_book" and self.validation:
+                self.validation.update_book(value)
+            elif kind == "validation_progress" and self.validation:
+                if not self.runner.cancel.is_set():
+                    self.validation.update_progress(value)
+            elif kind == "validation_end" and self.validation:
+                self.validation.finish(*value)
             elif kind == "progress":
                 self.indicator.configure(text=value)
             elif kind == "closed":
@@ -443,6 +466,8 @@ class Studio:
                         and view.opened == value.opened
                     ):
                         view.chart.set(value.prices, "")
+        if self.validation:
+            self.validation.refresh_clock()
         if self.closing and not (self.runner.thread and self.runner.thread.is_alive()):
             self.root.destroy()
             return

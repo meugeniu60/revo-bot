@@ -114,8 +114,8 @@ class StrategyTests(unittest.TestCase):
             def __init__(self, cancel):
                 self.cancel = cancel
 
-            def quotes(self):
-                return 172800, {"A/USD": Quote(100, 99, 101)}
+            def symbols(self):
+                return ["A/USD"]
 
             def history(self, symbol, start, end, interval):
                 return [(7200, 105), (3600, 100)]
@@ -129,7 +129,9 @@ class StrategyTests(unittest.TestCase):
         self.assertEqual(
             [v for k, v in events if k == "state"], ["Initializing...", "Stop", "Cleaning up...", "Start"]
         )
-        book = next(v for k, v in events if k == "portfolio")[1]
-        self.assertEqual(book["cash"], 10005)
+        book = [v for k, v in events if k == "validation_book"][-1]
+        self.assertAlmostEqual(book["realized_r"], ((100 - 2.49) * 1.05 - 2.49) / 100 - 1)
+        self.assertEqual((book["active"], book["closed"]), (0, 1))
+        self.assertEqual([v[0] for k, v in events if k == "validation_end"], ["Completed"])
         self.assertEqual(runner.paper.cash, 10000)
         self.assertEqual(runner.paper.history, [])

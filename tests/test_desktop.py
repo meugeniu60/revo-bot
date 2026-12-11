@@ -4,11 +4,14 @@ import tempfile
 import tkinter as tk
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from revo.engine import Portfolio
 from revo.graph import Strategy
 from revo.market import Quote
 from revo.ui.app import Studio
+from revo.ui.dialogs import Validation
+from revo.validation import PLANS, ValidationSettings
 
 
 class DesktopTests(unittest.TestCase):
@@ -95,3 +98,83 @@ class DesktopTests(unittest.TestCase):
         book.tick(3, {"A/USD": Quote(10.1, 10.1, 10.1)}, strategy, lambda _: None)
         app.update_book("Paper", book.snapshot())
         self.assertEqual(app.views[app.active].chart.points[-1], (3, 10.1))
+
+    def test_validation_tab_progress_calculator_and_restart(self):
+        app = self.app
+        paper = app.books["Paper"]
+        with patch.object(app.runner, "start") as start:
+            app.begin((0, 86400), ValidationSettings(100, "Standard"))
+        start.assert_called_once()
+        view = app.validation
+        self.assertEqual(app.active, "Validation")
+        self.assertEqual(app.mode, "Paper")
+        self.assertIs(app.books["Paper"], paper)
+        self.assertFalse(view.calculator.winfo_manager())
+        self.assertFalse(hasattr(view, "table"))
+        view.update_progress(dict(fraction=0.25, message="Loading history"))
+        self.assertEqual(view.progress["value"], 25)
+        self.assertIn("Estimated remaining", view.timing["text"])
+        result = dict(active=1, closed=2, realized_r=-0.19211, unrealized_r=0.218875,
+                      history=[(1, 0), (2, -0.19211)], buy_fees=7.47, sell_fees=4.48,
+                      closed_multipliers=[1.1, 0.8], active_multipliers=[1.25])
+        app.select_tab("Rule planner")
+        app.runner.emit("validation_book", result)
+        app.runner.emit("validation_end", ("Completed", "Validation complete"))
+        self.root.after_cancel(app.poll_job)
+        app.poll()
+        self.assertEqual(app.active, "Rule planner")
+        self.assertEqual(view.values["active"]["text"], "1")
+        self.assertEqual(view.values["closed"]["text"], "2")
+        self.assertEqual(view.progress["value"], 100)
+        self.assertEqual(view.calculator.winfo_manager(), "pack")
+        self.assertIn("$2.68", view.calculation["text"])
+        view.risk.set("0")
+        self.assertIn("positive", view.calculation["text"])
+        view.risk.set("200")
+        self.assertIn("$14.39", view.calculation["text"])
+        self.assertIn("$7.47", view.fee_totals["text"])
+        self.assertIn("Standard", view.fee_label["text"])
+        app.toggle_tab("Validation")
+        with patch.object(app.runner, "start"):
+            app.begin((86400, 172800), ValidationSettings(25, "Ultra"))
+        self.assertEqual(app.active, "Validation")
+        self.assertIs(app.validation, view)
+        self.assertFalse(view.calculator.winfo_manager())
+        self.assertEqual(view.values["closed"]["text"], "0")
+        self.assertEqual(view.progress["value"], 0)
+        self.assertEqual(view.risk.get(), "25")
+        self.assertIn("Ultra", view.fee_label["text"])
+        app.stop_validation()
+        self.assertTrue(app.runner.cancel.is_set())
+        self.assertEqual(str(view.stop_button["state"]), "disabled")
+        view.finish("Cancelled", "Cancelled")
+        self.assertFalse(view.calculator.winfo_manager())
+        self.assertIn("Partial", view.timing["text"])
+
+    def test_validation_dialog_accepts_r_and_plan_and_rejects_invalid_r(self):
+        run = Mock()
+        dialog = Validation(self.root, run)
+        dialog.attributes("-alpha", 0.0)
+        self.assertFalse(hasattr(dialog, "fee_entries"))
+        self.assertEqual(tuple(dialog.plan["values"]), PLANS)
+        self.assertEqual(str(dialog.plan["state"]), "readonly")
+        dialog.plan.set("Metal")
+
+        def descendants(widget):
+            for child in widget.winfo_children():
+                yield child
+                yield from descendants(child)
+
+        submit = next(w for w in descendants(dialog) if isinstance(w, tk.Button)
+                      and w["text"] == "Run validation")
+        for invalid in ("nan", "inf", "-1", "0", "abc"):
+            dialog.risk.delete(0, "end")
+            dialog.risk.insert(0, invalid)
+            submit.invoke()
+            run.assert_not_called()
+            self.assertIn("positive", dialog.error["text"])
+        dialog.risk.delete(0, "end")
+        dialog.risk.insert(0, "250")
+        submit.invoke()
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[1], ValidationSettings(250, "Metal"))

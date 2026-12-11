@@ -3,6 +3,7 @@ import tkinter as tk
 from datetime import date, datetime, timedelta, timezone
 from tkinter import ttk
 
+from ..validation import PLANS, ValidationSettings
 from . import theme as t
 
 
@@ -133,4 +134,25 @@ class Validation(Dialog):
                 activeforeground=t.TEXT,
                 selectcolor=t.FIELD,
             ).pack(side="left")
-        self.finish("Run validation", lambda: run(period_range(start.get(), count.get(), unit.get())))
+        self.risk = t.entry(self.line("1R (USD)"), width=12)
+        self.risk.insert(0, "100")
+        self.risk.pack(side="left", ipady=3)
+        self.plan = ttk.Combobox(self.line("Banking plan"), state="readonly", values=PLANS, width=14)
+        self.plan.set("Standard")
+        self.plan.pack(side="left")
+        t.label(self.body, "Each buy spends R, including the purchase fee.\n"
+                "Sale fees use the sale value and may fall in a different bracket.\n"
+                "Candle replay: transaction-count inputs are unavailable.\n"
+                "USD ordinary-crypto fees; monthly fair usage, spreads and\n"
+                "stablecoin-specific pricing are excluded.",
+                9, t.MUTED, justify="left").pack(anchor="w", pady=6)
+
+        def submit():
+            period = period_range(start.get(), count.get(), unit.get())
+            try:
+                risk = float(self.risk.get())
+            except ValueError:
+                raise ValueError("Enter a positive USD amount for R.") from None
+            run(period, ValidationSettings(risk, self.plan.get()))
+
+        self.finish("Run validation", submit)

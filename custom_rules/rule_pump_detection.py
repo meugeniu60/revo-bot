@@ -12,10 +12,13 @@ RULE = {'key': 'pump_detection',
 def check(ctx, inputs, settings, outputs) -> bool:
     # ctx exposes symbol, timestamp, price, previous and entry.
     # Read numeric inputs by name and assign named numeric outputs here.
-    transactions = ctx.metrics.transactions
-    tr_dt1 = ctx.metrics.derivative(transactions, 1)
-    tr_dt2 = ctx.metrics.derivative(transactions, 2)
+    volume = ctx.metrics.volumes
+    tr_dt1 = ctx.metrics.derivative(volume, 1)
+    tr_dt2 = ctx.metrics.derivative(volume, 2)
     
-    prev_tr = transactions[-1] - tr_dt1
-    outputs['Confidence'] = tr_dt1/prev_tr
-    return tr_dt2 > inputs['Trades Threshold'] and tr_dt1 > 0
+    prev_tr = volume[-1] - tr_dt1
+    if prev_tr == 0:
+        outputs['Confidence'] = 1
+    else:
+        outputs['Confidence'] = tr_dt1/prev_tr
+    return tr_dt2 > inputs['Volume Threshold'] and tr_dt1 >= 0

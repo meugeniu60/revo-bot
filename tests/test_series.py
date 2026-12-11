@@ -99,15 +99,16 @@ class SeriesTests(unittest.TestCase):
         graph = Graph(interval_minutes=5)
         buy = graph.add(rules["both"], 0, 0)
         for minutes, port in ((2, "Two"), (3, "Three")):
-            source = graph.add(rules["transactions_series"], 0, 0)
+            source = graph.add(rules["volume_series"], 0, 0)
             source.settings["Interval min"] = minutes
             graph.connect(Edge(source.id, "Series", buy.id, port), rules)
         market = Mock()
-        market.history.return_value = [(600, 50)]
+        market.history.return_value = [(i*60, 50, i) for i in range(2, 11)]
         market.trade_bars.return_value = {i*60: {"A/USD": TradeBar(1, i, 50)} for i in range(2, 11)}
         Runner()._validate(market, Strategy(graph, rules), {"A/USD": Quote(50, 50, 50)}, 60, 600)
         self.assertEqual(seen, [((7, 11, 15, 19), (15, 24))])
-        market.trade_bars.assert_called_once_with(60, 600, 60)
+        market.trade_bars.assert_not_called()
+        market.history.assert_called_once_with("A/USD", 60, 600, 1, with_volume=True)
 
     def test_live_and_replay_mixed_intervals(self):
         results = []
@@ -122,7 +123,7 @@ class SeriesTests(unittest.TestCase):
         graph = Graph(interval_minutes=5)
         buy = graph.add(rules["probe"], 0, 0)
         for minutes, port in ((1, "Fine"), (0, "Coarse")):
-            source = graph.add(rules["transactions_series"], 0, 0)
+            source = graph.add(rules["volume_series"], 0, 0)
             source.settings["Interval min"] = minutes
             graph.connect(Edge(source.id, "Series", buy.id, port), rules)
         strategy = Strategy(graph, rules)
@@ -130,14 +131,14 @@ class SeriesTests(unittest.TestCase):
         quotes = {symbol: Quote(50, 50, 50)}
         bars = {60*i: {symbol: TradeBar(i, i, 50)} for i in range(1, 11)}
         market = Mock()
-        market.history.return_value = [(600, 50), (300, 50)]
+        market.history.return_value = [(i*60, 50, i) for i in range(10, 0, -1)]
         market.trade_bars.return_value = bars
         Runner()._validate(market, strategy, quotes, 0, 600)
         self.assertEqual(results, [
             (300, (1, 2, 3, 4, 5), (15,), 60, 300),
             (600, tuple(range(1, 11)), (15, 40), 60, 300),
         ])
-        market.trade_bars.assert_called_once_with(0, 600, 60)
+        market.trade_bars.assert_not_called()
 
         def submit(fn, start, end, seconds):
             job = Future()

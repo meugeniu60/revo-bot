@@ -26,9 +26,24 @@ The paper account starts with **$10,000** and buys **$100 per position**, with a
 
 Live checks use the last trade price. Paper buys fill at the current ask and sells fill at the bid. Returns use portfolio equity marked at the bid. The funds chart shows uninvested cash. Day, week (Monday start), and month returns use UTC calendar boundaries. Click a position to follow its price from entry. The paper account and its charts are checkpointed in `.revo-paper.sqlite3` on fills, periodically, and when stopping.
 
-**File → Validation Run…** accepts a UTC start date and a duration. The worker downloads historical candles for currently quoted USD pairs and replays completed closes in timestamp order. For strategies using quotes alone, periods of up to 31 days use hourly candles. Longer periods use daily candles. Results appear under **Validation** in the regular Status tab. The **Paper** selector returns to the live account. The public endpoint's rate limit means a full-market run can take several minutes.
+**File → Validation Run…** accepts a UTC start date, duration, **1R in USD**, and a **banking plan** (Standard, Plus, Premium, Metal or Ultra). Starting a run immediately opens the separate **Validation** tab, with progress, elapsed time, approximate time remaining, active/closed position counters, fee totals, and a realized P/L chart in R. **Stop validation** works during initialization and replay. Cancelled or failed runs retain partial results without enabling the final calculator. Hide or reopen the tab through **View**.
 
-Validation uses the candle close for both sides of each simulated fill. Results exclude fees, slippage, and delisted markets absent from the current universe. A rule using the previous price compares consecutive observations, so its sampling period differs between live quotes and candle replay.
+Validation uses the ordinary crypto exchange fees from [Revolut's Romanian personal fee schedule](https://www.revolut.com/ro-RO/legal/exchangingcryptocurrenciespersonalfees/) and its linked [USD minimum-fee table](https://cdn.revolut.com/terms_and_conditions/pdf/crypto_minimum_fees_local_currency_f3d04376_1.0.0_1766757154_en.pdf), checked on 11 December 2026. A fee is the **greater** of the applicable minimum and the plan's percentage, not their sum. The current schedule is applied throughout the replay, including historical dates; historical fee changes are not modeled.
+
+There is no starting cash balance or capital limit. Every entry spends **1R including its purchase fee**, with at most one active position per symbol. For `fee(value, plan)` in USD:
+
+- Invested amount: `R - fee(R, plan)`.
+- Gross sale value: `invested_amount × sell_price / buy_price`.
+- Sale proceeds: `gross_sale_value - fee(gross_sale_value, plan)`.
+- Realized P/L: `sale_proceeds - R`, expressed in R by dividing by R.
+
+The sale selects its own bracket based on its gross value after the purchase fee. For example, Standard with R = $24 pays $1.49 on entry, leaving $22.51 invested. A 20% price rise produces a $27.012 sale, whose fee is $1.99, giving $1.022 profit. A fall can move the sale to a lower bracket instead. Fee totals are reported separately but are **already deducted** from P/L; no additional fixed-cost multiplication is applied.
+
+Open positions remain open and are marked at the last available replay price, with buy fees deducted and no assumed sale fee. After completion, the calculator starts with the run's R and plan. Changing R recalculates both fees **per recorded position**, rather than scaling the old R total. This requires no new market download: strategy decisions use prices and indicators, not stake size. The chart and counters retain the original run settings.
+
+This is an **ordinary-crypto retail exchange-fee estimate**, not Revolut X execution pricing. Monthly fair-usage charges, stablecoin-specific pricing/exemptions, and retail spreads are excluded and labeled in the UI. The USD table is used directly, with no RON/EUR conversion. Amounts retain calculation precision internally and are rounded for display, so cent-level settlement rounding may differ.
+
+The worker downloads historical candles for currently listed USD pairs and replays completed closes in timestamp order. Strategies using quotes alone use hourly candles for periods up to 31 days, otherwise daily candles; strategies using indicators use the strategy interval. Validation uses the candle close for both sides of each fill. Results exclude slippage and delisted markets absent from the current universe. A rule using the previous price compares consecutive observations, so its sampling period differs between live quotes and candle replay. Full-market candle downloads can still take several minutes or longer. Validation never downloads individual trades or requires valid live quote prices. Price and volume indicators use completed candles; smaller supported candles are aggregated for custom intervals. Missing candles break the affected history. Transaction counts are unavailable (not zero), so dependent built-in checks are skipped. Custom rules should handle unavailable metrics through `MetricUnavailable`. Live trading continues to use trade-based indicators.
 
 ## Variables and sampling intervals
 
@@ -141,6 +156,7 @@ Saved source-specific derivative blocks and **Fourier price** blocks retain thei
 | `revo/graph.py` | Block graph, connection validation, and strategy evaluation |
 | `revo/market.py` | Public quotes, historical candles, and rate limiting |
 | `revo/engine.py` | Paper accounting, worker lifecycle, cancellation, and queued events |
+| `revo/validation.py` | Revolut USD fee brackets, banking plans, per-position P/L calculations, and progress estimates |
 | `revo/ledger.py` | Persistent paper account and entry-time exit graphs |
 | `revo/ui/` | Planner, portfolio views, console, menus, and dialogs |
 

@@ -16,10 +16,11 @@ def money(value):
 
 
 class Chart(tk.Canvas):
-    def __init__(self, parent):
+    def __init__(self, parent, format_value=money):
         super().__init__(parent, bg=t.CARD, highlightthickness=0, height=198)
         self.points = []
         self.empty = ""
+        self.format_value = format_value
         self.bind("<Configure>", lambda _: self.draw())
 
     def set(self, points, empty):
@@ -48,7 +49,7 @@ class Chart(tk.Canvas):
                 right + 8,
                 top + (bottom - top) * i / 3,
                 anchor="w",
-                text=money(high - (high - low) * i / 3),
+                text=self.format_value(high - (high - low) * i / 3),
                 fill=t.MUTED,
                 font=(t.MONO, 9),
             )
